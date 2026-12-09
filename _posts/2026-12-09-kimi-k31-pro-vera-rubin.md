@@ -24,7 +24,7 @@ On SemiAnalysis AgentX, vLLM with Dynamo on Vera Rubin NVL72 serves Kimi K3.1 Pr
 What got us there:
 
 - **The right parallelism for each phase.** Prefill and decode each get their own layout, which changes with load. Prefill uses TP8 + DCP8 for low latency and DEP with dense Distributed Weight Data Parallelism (DWDP) for high throughput, which lets DEP fit on 8 GPUs and frees memory for KV. Decode uses TP16 + DCP16 at low concurrency and hybrid DP8 × (TP4 + DCP4) with wide EP at high concurrency.
-- **Balanced ranks and more KV capacity.** A data-parallel load balancer (DPLB), with context-aware routing in the Dynamo router and a per-step time budget in the vLLM scheduler, keeps the lockstep DEP prefill ranks evenly loaded. A global Mooncake KV pool over host DRAM and idle GPU HBM holds cached context at max throughput.
+- **Balanced ranks and more KV capacity.** A data-parallel load balancer (DPLB), with context-aware routing in the Dynamo router and a per-step time budget in the vLLM scheduler, keeps the lockstep DEP prefill ranks evenly loaded. DWDP and the HBM KV pool work together: DWDP frees 58 GiB of HBM per prefill GPU, and the pool turns that freed memory, plus decode headroom, into a global Mooncake KV store shared with host DRAM. That adds 2,752 GiB (+15%) and keeps the prefix-cache hit rate at 95.5% at max throughput.
 - **Kernels near the speed of light.** A latency-specialized decode path rebuilt for Rubin makes the batch-1 decode step 1.57× faster, and Rubin-local MegaMoE and a persistent KDA decode kernel make the high-batch MoE layer up to 2.8× and KDA decode 3.8× faster.
 
 ## The right parallelism for each phase
@@ -39,34 +39,37 @@ We use **TP8 + DCP8 for prefill at low concurrency** and **DEP8 or DEP16 with DW
 
 #### High throughput: DEP + DWDP
 
-At high load, even optimized DEP prefill is about 1.5× faster than TP8 + DCP8 for the same 8K new tokens per GPU. Data parallelism gives each GPU whole requests, so the dense layers need no collectives and every kernel gets large, independent work.
+At high load, DEP prefill is about 1.5× faster than TP8 + DCP8 for the same 8K new tokens per GPU. Data parallelism gives each GPU whole requests, so the dense layers need no collectives and every kernel gets large, independent work.
 
-But in real serving, DEP steps run about 20–30% longer than in the bench, because each step waits for its busiest rank (about 28% of the step). The data-parallel load balancer (DPLB, below) targets this wait.
+DEP has two costs. First, memory: plain DEP8 does not fit. Each GPU holds its share of the routed experts (about 180 GiB) plus a full copy of the 68 GiB of dense weights, and runs out of memory at load. Second, lockstep: DEP16 fits, but its 16 ranks synchronize at every MoE layer, so the slowest rank (one with a longer context or more expert tokens) sets the pace for the whole group.
 
-Plain DEP8 does not fit: each GPU holds its share of the routed experts (about 180 GiB) plus a full copy of the 68 GiB of dense weights, and runs out of memory at load. DEP16 fits, but 16 ranks synchronize at every MoE layer, so a rank with a longer context or more expert tokens stalls the group.
+We address the memory cost with Distributed Weight Data Parallelism (DWDP), developed in [TensorRT-LLM](https://nvidia.github.io/TensorRT-LLM/latest/blogs/tech_blog/blog19_DWDP_Distributed_Weight_Data_Parallelism_for_High_Performance_LLM_Inference_on_NVL72.html). Each GPU keeps only a shard of the dense weights and fetches the rest from its peers over NVLink, two layers ahead. The routed experts stay on expert parallelism, since copying them would move too much data per layer. DWDP suits Rubin: all 72 GPUs in an NVL72 rack share one NVLink domain, and prefill chunks are long enough to hide the copies behind compute.
 
-We incorporated Distributed Weight Data Parallelism (DWDP), developed in [TensorRT-LLM](https://nvidia.github.io/TensorRT-LLM/latest/blogs/tech_blog/blog19_DWDP_Distributed_Weight_Data_Parallelism_for_High_Performance_LLM_Inference_on_NVL72.html), for the dense weights. Each GPU keeps only a shard of them and fetches the rest from its peers over NVLink two layers ahead; the routed experts stay on expert parallelism, since copying them would move too much data per layer. This suits Rubin because all 72 GPUs in an NVL72 rack share one NVLink domain, and prefill chunks are long enough to hide the copies behind compute. Figure 2 shows where each layout's HBM goes.
+DWDP buys two things, shown in Figure 2:
+
+- **DEP fits on 8 GPUs.** Without DWDP, the smallest DEP prefill group that fits is 16 GPUs. With it, DEP8 fits, so prefill capacity can be added in steps of 8 GPUs to match the decode rate in P/D disaggregation. A smaller group also means fewer ranks in lockstep, and the router gets more independent prefill queues.
+- **More KV memory.** On DEP16, DWDP raises the KV cache per GPU from 71 to 129 GiB. The freed HBM also extends the global KV store beyond host DRAM (see the HBM KV pool section below).
 
 <iframe class="vllm-embed" src="/assets/interactive_pages/k31r-figure-2.html" title="HBM per prefill GPU by layout: weights, DWDP staging buffers, activations + workspace, KV cache" style="display: block; width: 100%; height: 491px; border: 0; overflow: hidden;" loading="lazy" scrolling="no"></iframe>
 
 *Figure 2. HBM per prefill GPU by layout: weights, DWDP staging buffers, activations + workspace, and KV cache.*
 
-Dense DWDP brings two main benefits. First, DEP fits on fewer GPUs. Without DWDP the smallest DEP prefill group that fits is 16 GPUs; with it DEP8 fits, so prefill capacity can be added in steps of 8 GPUs to match the decode rate in P/D disaggregation. The smaller group is also somewhat faster: with fewer ranks per group, less time goes to waiting for the slowest rank, and the router gets more independent prefill queues, so at mid concurrency two DEP8 + DWDP8 groups beat one DEP16 group. Second, DWDP saves prefill memory: on DEP16 it raises the KV cache per GPU from 71 to 129 GiB (Figure 2), and the freed HBM can serve as KV store capacity in addition to host DRAM (see the HBM KV pool section below). At max throughput many more sessions are active at once, and each one's context has to stay cached between turns, so KV capacity matters most and DEP16 + DWDP16 wins.
+Which layout wins depends on load. At mid concurrency, two DEP8 + DWDP8 groups beat one DEP16 group, because less time goes to waiting for the slowest rank. At max throughput, many more sessions are active at once and each one's context has to stay cached between turns. KV capacity then binds, so DEP16 + DWDP16, with the most free HBM, wins.
 
 #### Low latency: TP8 + DCP8
 
-At low concurrency, time to first token depends on how fast one prompt finishes, so TP8 + DCP8 splits each prompt over all 8 GPUs. The cost is sequence-parallel collectives around every layer, narrower GEMMs, and a KDA recurrence over a few heads of one sequence per rank. At C16, where prefill runs TP8 + DCP8, TTFT was 187 ms P50.
+At low concurrency, only a few prompts arrive at a time, so prefill throughput is not the bottleneck; what matters is how fast each prompt finishes. DEP would run each prompt on a single GPU, while TP8 + DCP8 splits it across all 8, giving lower TTFT than DEP.
 
 ### Decode
 
-At low concurrency, TP16 + DCP16 spreads each step over 16 GPUs: TP splits the matrix operations, and DCP splits the cached sequence by position, so each GPU reads only its share of the KV history. At higher concurrency we switch to hybrid DP × (TP4 + DCP4) with wide EP: DP assigns requests to groups of four GPUs, TP4 and DCP4 split the dense work and each request's history within a group, and MoE layers route tokens across the whole decode engine (EP16 or EP32).
+The best decode layout depends on load. Figure 3 shows decode step time for each layout as requests per GPU grow: TP16 + DCP16 is fastest below about 1.5 requests per GPU, and hybrid DP × (TP4 + DCP4) with wide EP above it.
 
 <iframe class="vllm-embed" src="/assets/interactive_pages/k31r-figure-3.html" title="Decode step time by layout and load (7 draft tokens, 78K context, VR200)" style="display: block; width: 100%; height: 557px; border: 0; overflow: hidden;" loading="lazy" scrolling="no"></iframe>
 
 *Figure 3. Decode step time by layout and load (7 draft tokens, 78K context, VR200).*
 
-- **Low load: TP16 + DCP16.** Below 1.5 requests per GPU, TP16 + DCP16 is the fastest layout, 2–3.5× faster than the DP layouts at 1/4 request per GPU or less: each GPU reads only 1/16 of the weights and context per step.
-- **High load: hybrid DP8 × (TP4 + DCP4) with EP32.** The DP layouts stay flat at 13–16 ms up to 4 requests per GPU, because lockstep ranks read the experts no matter how many rows they hold. EP32 reads half the expert bytes of EP16 (44.6 vs 89.1 GiB per GPU), so it is 2 ms faster from 2 to 16 requests per GPU and fits 36 requests per GPU instead of 26.
+- **Below 1.5 requests per GPU: TP16 + DCP16.** TP splits the matrix operations, and DCP splits each request's cached context by position, so each GPU reads only 1/16 of the weights and context per step. At 1/4 request per GPU or less, it is 2–3.5× faster than the DP layouts.
+- **Above 1.5 requests per GPU: hybrid DP8 × (TP4 + DCP4) with EP32.** DP assigns requests to groups of four GPUs. Within a group, TP4 and DCP4 split the dense work and each request's context, and the MoE layers route tokens across the whole decode engine. The DP layouts stay flat at 13–16 ms up to 4 requests per GPU, because lockstep ranks read all their experts no matter how many rows they hold. EP32 reads half the expert bytes of EP16 (44.6 vs 89.1 GiB per GPU), so it is 2 ms faster from 2 to 16 requests per GPU and fits 36 requests per GPU instead of 26.
 - **Why not pure DEP.** DEP16 and DEP32 run within 1–2 ms of the hybrids, but every GPU keeps a full copy of the 68 GiB of non-expert weights. The hybrid shares them across 4 GPUs, which leaves 51 GiB more KV per GPU, reads 4× fewer dense bytes per step, and cuts the lockstep ranks per engine from 32 to 8.
 
 ## Engine: balanced ranks and more KV capacity
